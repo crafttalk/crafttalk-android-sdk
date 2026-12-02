@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+src=$(cd "$(dirname "$0")" && pwd)
+hooks="$(git rev-parse --path-format=absolute --git-common-dir)/hooks"
+configured=$(git config --get core.hooksPath || :)
+case "$configured" in
+    ""|.githooks|"$hooks") ;;
+    *) echo "Используется другой core.hooksPath: $configured. Установка остановлена." >&2; exit 1 ;;
+esac
+
+files=(pre-push android-test-device.gradle)
+for file in "${files[@]}"; do
+    target="$hooks/$file"
+    if [[ -e "$target" || -L "$target" ]]; then
+        [[ -L "$target" && $(readlink "$target") == "crafttalk-android/$file" ]] || {
+            echo "Файл $target уже используется. Установка остановлена." >&2
+            exit 1
+        }
+    fi
+done
+
+mkdir -p "$hooks/crafttalk-android"
+install -m 644 "$src/android-test-device.gradle" "$hooks/crafttalk-android/android-test-device.gradle"
+install -m 755 "$src/pre-push" "$hooks/crafttalk-android/pre-push"
+for file in "${files[@]}"; do
+    [[ -L "$hooks/$file" ]] || ln -s "crafttalk-android/$file" "$hooks/$file"
+done
+git config --local core.hooksPath "$hooks"
