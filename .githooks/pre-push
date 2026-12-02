@@ -2,6 +2,7 @@
 set -euo pipefail
 
 root=$(git rev-parse --show-toplevel)
+hook_dir=$(cd "$(dirname "$0")" && pwd)
 checked=" "
 while read -r local_ref local_oid remote_ref remote_oid; do
     [[ $local_oid =~ ^0+$ ]] && continue
@@ -26,7 +27,7 @@ while read -r local_ref local_oid remote_ref remote_oid; do
 
         cd "$snapshot"
         echo "Android-тесты $local_ref ($commit). Gradle автоматически запустит тестовый эмулятор API 32." >&2
-        if ./gradlew --init-script "$root/.githooks/android-test-device.gradle" --max-workers=1 \
+        if sh ./gradlew --init-script "$hook_dir/android-test-device.gradle" --max-workers=1 \
             :chat:prePushApi32DebugAndroidTest --rerun :app:prePushApi32DebugAndroidTest --rerun </dev/null; then
             exit 0
         else
