@@ -54,7 +54,7 @@ class FileInteractor
                     alternativeFile = alternativeFile,
                     downloadedSuccess = {
                         messageRepository.updateTypeDownloadProgressOfMessageWithAttachment(id, TypeDownloadProgress.DOWNLOADED)
-                        openDocument(documentFile)
+                        openDocument(if (documentFile.isFile) documentFile else alternativeFile)
                     },
                     downloadedFail = {
                         messageRepository.updateTypeDownloadProgressOfMessageWithAttachment(id, TypeDownloadProgress.NOT_DOWNLOADED)
