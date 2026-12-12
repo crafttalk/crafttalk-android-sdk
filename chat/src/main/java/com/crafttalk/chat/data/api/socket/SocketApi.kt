@@ -45,15 +45,44 @@ import java.net.URISyntaxException
 import java.net.URL
 import java.util.*
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 
 
-class SocketApi(
-    private val okHttpClient: OkHttpClient,
+class SocketApi internal constructor(
     private val messageDao: MessagesDao,
     private val gson: Gson,
-    private val context: Context
+    private val context: Context,
+    private val viewModelScope: CoroutineScope,
+    private val createSocket: () -> Socket,
+    private val scheduleSettingsRefresh: (ScheduledExecutorService, Runnable) -> Unit
 ) {
+
+    constructor(
+        okHttpClient: OkHttpClient,
+        messageDao: MessagesDao,
+        gson: Gson,
+        context: Context
+    ) : this(
+        messageDao = messageDao,
+        gson = gson,
+        context = context,
+        viewModelScope = CoroutineScope(Dispatchers.IO + Job()),
+        createSocket = {
+            val opt = IO.Options().apply {
+                callFactory = okHttpClient
+                webSocketFactory = okHttpClient
+            }
+            val manager = Manager(
+                URI("${ChatParams.urlChatScheme}://${ChatParams.urlChatHost}"),
+                opt
+            )
+            manager.socket("/${ChatParams.urlChatNameSpace}", opt)
+        },
+        scheduleSettingsRefresh = { executor, task ->
+            executor.schedule(task, 0, TimeUnit.MILLISECONDS)
+        }
+    )
 
     private var socket: Socket? = null
     private lateinit var visitor: Visitor
@@ -81,8 +110,6 @@ class SocketApi(
     var chatStatus = ChatStatus.NOT_ON_CHAT_SCREEN_BACKGROUND_APP
     private var countNewMessages = 0
 
-    private val viewModelJob = Job()
-    private val viewModelScope = CoroutineScope(Dispatchers.IO + viewModelJob)
     private var isSendGreet = false
 
     val executorService = Executors.newSingleThreadScheduledExecutor()
@@ -125,15 +152,7 @@ class SocketApi(
     fun initSocket() {
         if (socket == null) {
             socket = try {
-                val opt: IO.Options = IO.Options().apply {
-                    callFactory = okHttpClient
-                    webSocketFactory = okHttpClient
-                }
-                val manager = Manager(
-                    URI("${ChatParams.urlChatScheme}://${ChatParams.urlChatHost}"),
-                    opt
-                )
-                manager.socket("/${ChatParams.urlChatNameSpace}", opt).apply {
+                createSocket().apply {
                     setAllListeners(this)
                 }
             } catch (e: URISyntaxException) {
@@ -207,7 +226,7 @@ class SocketApi(
         chatEventListener?.let { this.chatEventListener = it }
         this.visitor = visitor
         socket?.run(::connectUser)
-        executorService.schedule(getSettingsFromServerTask, 0, TimeUnit.MILLISECONDS)
+        scheduleSettingsRefresh(executorService, getSettingsFromServerTask)
     }
 
     private fun setAllListeners(socket: Socket) {
