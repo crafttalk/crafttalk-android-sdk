@@ -16,23 +16,25 @@ import com.crafttalk.chat.domain.interactors.VisitorInteractor
 import com.crafttalk.chat.domain.repository.IConditionRepository
 import com.crafttalk.chat.domain.repository.IPersonRepository
 import com.crafttalk.chat.domain.repository.IVisitorRepository
+import com.crafttalk.chat.requireKnownIssueRun
 import com.crafttalk.chat.utils.AuthType
 import com.crafttalk.chat.utils.ChatParams
 import com.crafttalk.chat.utils.ClickableLinkMode
 import com.google.gson.Gson
 import io.socket.client.Manager
 import io.socket.client.Socket
+import java.lang.reflect.Proxy
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.yield
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
-import org.junit.Ignore
 import org.junit.Test
-import java.lang.reflect.Proxy
 
 class ReconnectMessagesTest {
     @Test
@@ -109,9 +111,9 @@ class ReconnectMessagesTest {
         assertStored(outgoing, rows().single(), MessageType.RECEIVED_BY_OPERATOR)
     }
 
-    @Ignore("Запоздалое подтверждение посредника откатывает статус полученного оператором сообщения с 12 на 11")
     @Test
     fun lateMediatorAcknowledgementKeepsOperatorDeliveryStatus() = withChat {
+        requireKnownIssueRun("Позднее подтверждение посредника откатывает статус доставки")
         val outgoing = TextMessage("outgoing", 100, "Received?", isReply = false)
         receive(outgoing)
         acknowledge(outgoing, MessageType.RECEIVED_BY_OPERATOR, timestamp = 102)
@@ -119,6 +121,182 @@ class ReconnectMessagesTest {
 
         acknowledge(outgoing, MessageType.RECEIVED_BY_MEDIATOR, timestamp = 101)
         assertStored(outgoing, rows().single(), MessageType.RECEIVED_BY_OPERATOR)
+    }
+
+    @Test fun repeatedAcknowledgementsDoNotCreateRowsOrExtraUnreadUpdates() = withChat {
+        val sent = TextMessage("sent", 100, "Спасибо", isReply = false)
+        receive(sent)
+        unreadUpdates.clear()
+        repeat(2) { acknowledge(sent, MessageType.RECEIVED_BY_OPERATOR, 110) }
+        assertStored(sent, rows().single(), MessageType.RECEIVED_BY_OPERATOR)
+        assertTrue(unreadUpdates.isEmpty())
+    }
+
+    @Test fun duplicateLiveMessagesAreStoredOnceAndLaterEventsStillArrive() = withChat {
+        val message = TextMessage("duplicate", 100, "Первое")
+        repeat(2) { receive(message) }
+        receive(TextMessage("next", 101, "Второе"))
+        assertEquals(listOf("next", "duplicate"), rows().map { it.id })
+    }
+
+    @Test fun repeatedLiveDeliveryCountsTheSameOperatorMessageOnce() = withChat {
+        requireKnownIssueRun("Повторная доставка увеличивает счётчик непрочитанных дважды")
+        val message = TextMessage("duplicate", 100, "Здравствуйте")
+        unreadUpdates.clear()
+        repeat(2) { receive(message) }
+        assertStored(message, rows().single())
+        assertEquals(listOf(1 to false), unreadUpdates)
+    }
+
+    @Test fun liveFilesAndQuotedFilesKeepNamesSizesAndSourceIds() = withStorage {
+        receiveJson(attachment("source", "bill.pdf", "FILE"))
+        receiveJson(TextMessage("answer", 200, "Получено").toJson()
+            .put("reply_to_message", attachment("source", "bill.pdf", "FILE")))
+        val file = row("source")
+        assertEquals("bill.pdf", file.attachmentName)
+        assertEquals(6L, file.attachmentSize)
+        val reply = row("answer")
+        assertEquals("source", reply.repliedMessageId)
+        assertEquals("bill.pdf", reply.repliedMessageAttachmentName)
+        assertEquals(6L, reply.repliedMessageAttachmentSize)
+        assertEquals(file.attachmentUrl, reply.repliedMessageAttachmentUrl)
+    }
+
+    @Test fun liveImageAndQuotedImagePersistMeasuredDimensions() = withStorage {
+        receiveJson(attachment("photo", "photo.png", "IMAGE"))
+        val photo = row("photo")
+        assertEquals(13 to 7, photo.width to photo.height)
+        receiveJson(TextMessage("answer", 200, "Фото").toJson()
+            .put("reply_to_message", attachment("photo", "photo.png", "IMAGE")))
+        val quote = row("answer")
+        assertEquals("photo", quote.repliedMessageId)
+        assertEquals(13 to 7, quote.repliedMessageAttachmentWidth to quote.repliedMessageAttachmentHeight)
+    }
+
+    @Test fun liveGifKeepsItsFilenameAndDecodedDimensions() = withStorage {
+        receiveJson(attachment("gif", "loop.gif", "image/gif"))
+        val gif = row("gif")
+        assertEquals("loop.gif", gif.attachmentName)
+        assertEquals(1 to 1, gif.width to gif.height)
+    }
+
+    @Test fun oneMarkdownFileIsSaved() = checkMarkdownFiles(1)
+    @Test fun twoMarkdownFilesAreSaved() = checkMarkdownFiles(2)
+    @Test fun threeMarkdownFilesAreSaved() = checkMarkdownFiles(3)
+    @Test fun fourMarkdownFilesAreSaved() = checkMarkdownFiles(4)
+    @Test fun fiveMarkdownFilesAreSaved() {
+        requireKnownIssueRun("Сокет сохраняет только первые четыре вложения")
+        checkMarkdownFiles(5)
+    }
+
+    @Test fun smallMarkdownBatchesCompleteOperatorUpdates() {
+        requireKnownIssueRun("Для 1–3 файлов выход за границы списка прерывает обновление оператора")
+        withStorage {
+            for (count in 1..3) {
+                val html = (1..count).joinToString(" ") {
+                    """<a class="ct-markdown__file" href="/webchat/file/$it.pdf">$it.pdf</a>"""
+                }
+                receiveJson(TextMessage("batch-$count", 100L + count, html).toJson()
+                    .put("operator_id", "operator-$count").put("operator_name", "Анна"))
+            }
+            assertEquals(listOf("operator-1", "operator-2", "operator-3"), updatedOperators)
+        }
+    }
+
+    private fun checkMarkdownFiles(count: Int) = withStorage {
+        val names = (1..count).map { "report-$it.pdf" }
+        val html = names.joinToString(" ") {
+            """<a class="ct-markdown__file" href="/webchat/file/$it">$it</a>"""
+        }
+        receiveJson(TextMessage("files", 100, html).toJson())
+        assertEquals(names, rows().sortedBy { it.arrivalTime }.map { it.attachmentName })
+        assertEquals(count, rows().distinctBy { it.id }.size)
+        assertTrue(rows().all { it.attachmentSize == 6L })
+        assertEquals(count, unreadUpdates.count { it == (1 to false) })
+    }
+
+    @Test fun invalidTimestampDoesNotCorruptFollowingLiveMessage() = withChat {
+        unreadUpdates.clear()
+        receiveJson(TextMessage("bad", 10, "Invalid").toJson().put("timestamp", "not-a-number"))
+        receiveJson(TextMessage("valid", 20, "Доставлено").toJson())
+        assertEquals(listOf("valid"), rows().map { it.id })
+        assertEquals(listOf(1 to false), unreadUpdates)
+    }
+
+    @Test fun missingIdInAnEmptyChatGetsALocalIdentity() = withChat {
+        val json = TextMessage("removed", 10, "Первое").toJson().apply { remove("id") }
+        receiveJson(json)
+        val message = rows().single()
+        assertTrue(message.id.isNotBlank())
+        assertEquals("Первое", message.message)
+        assertEquals(10L, message.timestamp)
+    }
+
+    @Test fun missingIdCannotOverwriteExistingHistoryOrBlockTheNextEvent() = withChat {
+        receive(TextMessage("stored", 10, "Первое"))
+        receiveJson(TextMessage("removed", 11, "Без ID").toJson().apply { remove("id") })
+        receiveJson(TextMessage("next", 12, "Последнее").toJson())
+        assertEquals(listOf("next", "stored"), rows().map { it.id })
+        assertEquals("Первое", rows().last().message)
+    }
+
+    @Test fun unknownReceiptDoesNotChangeUnrelatedOutgoingMessages() = withChat {
+        val sent = TextMessage("a", 100, "Отправлено", isReply = false)
+        receive(sent)
+        acknowledge(sent.copy(id = "missing"), MessageType.RECEIVED_BY_OPERATOR, 120)
+        assertStored(sent, rows().single())
+    }
+
+    @Test fun duplicateLiveMessagesBufferedDuringSyncCountOnlyOnce() = withChat {
+        requireKnownIssueRun("Повтор сообщения в буфере синхронизации удваивает непрочитанные")
+        unreadUpdates.clear()
+        reconnect()
+        awaitHistoryRequest()
+        repeat(2) { receive(TextMessage("same", 123, "Повтор")) }
+        respondWithHistory()
+        assertEquals(listOf("same"), rows().map { it.id })
+        assertEquals(listOf(1 to false), unreadUpdates)
+    }
+
+    @Test fun secondReconnectKeepsTheReadBoundaryAndDoesNotReplayOldBuffer() = withChat {
+        val first = TextMessage("first", 100, "Вопрос")
+        val own = TextMessage("own", 101, "Ответ", isReply = false)
+        reconnect()
+        awaitHistoryRequest()
+        receive(first)
+        receive(own)
+        respondWithHistory()
+        unreadUpdates.clear()
+        reconnect()
+        awaitHistoryRequest()
+        receive(TextMessage("next", 103, "Новый ответ"))
+        respondWithHistory()
+        assertEquals(listOf("next", "own", "first"), rows().map { it.id })
+        assertEquals(listOf(1 to false), unreadUpdates)
+        assertEquals(1, readPointUpdates.size)
+    }
+
+    private fun attachment(id: String, name: String, type: String) =
+        TextMessage(id, 100, "").toJson().put("attachment_url", "/webchat/file/$name")
+            .put("attachment_type", type).put("attachment_name", name)
+
+    private fun withStorage(scenario: suspend TestChat.() -> Unit) = withChat {
+        val scheme = ChatParams.urlChatScheme
+        val host = ChatParams.urlChatHost
+        val locale = ChatParams.locale
+        AttachmentServer().use { storage ->
+            try {
+                ChatParams.urlChatScheme = "http"
+                ChatParams.urlChatHost = storage.host
+                ChatParams.locale = java.util.Locale.US
+                unreadUpdates.clear()
+                scenario()
+            } finally {
+                ChatParams.urlChatScheme = scheme
+                ChatParams.urlChatHost = host
+                ChatParams.locale = locale
+            }
+        }
     }
 
     private fun withChat(scenario: suspend TestChat.() -> Unit) = runBlocking {
@@ -160,6 +338,7 @@ class ReconnectMessagesTest {
         private val transport = ScriptedSocket()
         private val liveMessageHandled = Channel<Unit>(Channel.UNLIMITED)
         private val historyMerged = Channel<Unit>(Channel.UNLIMITED)
+        val updatedOperators = mutableListOf<String>()
         val unreadUpdates = mutableListOf<Pair<Int, Boolean>>()
         val readPointUpdates = mutableListOf<List<Pair<String, Long>>>()
         private val socketApi = SocketApi(
@@ -206,7 +385,10 @@ class ReconnectMessagesTest {
                     unreadUpdates.add(count to hasUserMessage)
                 },
                 getPersonPreview = { null },
-                updatePersonName = { _, _ -> liveMessageHandled.send(Unit) },
+                updatePersonName = { id, _ ->
+                    if (id != null) updatedOperators.add(id)
+                    liveMessageHandled.send(Unit)
+                },
                 chatEventListener = null
             )
         }
@@ -248,6 +430,19 @@ class ReconnectMessagesTest {
         suspend fun completeHistory(vararg messages: TextMessage) {
             awaitHistoryRequest()
             respondWithHistory(*messages)
+        }
+
+        suspend fun receiveJson(json: JSONObject) {
+            transport.deliver("message", json)
+            // The scripted listener runs on the enclosing runBlocking event loop.
+            yield()
+        }
+
+        suspend fun row(id: String): MessageEntity {
+            while (true) {
+                dao.getMessageById(id)?.let { return it }
+                delay(10)
+            }
         }
 
         fun rows() = dao.getAllMessages()
