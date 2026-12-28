@@ -8,6 +8,7 @@ import com.crafttalk.chat.presentation.ChatEventListener
 import com.crafttalk.chat.utils.AuthType
 import com.crafttalk.chat.utils.ChatParams
 import com.crafttalk.chat.utils.ChatStatus
+import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Before
@@ -19,6 +20,9 @@ class AuthInteractorTest {
     private val previousVisitorHeaders = ChatParams.visitorHeaders
     private val authRepository = CallbackAuthRepository()
     private val conditionRepository = InMemoryConditionRepository()
+
+    private var syncCount = 0
+    private val forwardedMarks = mutableListOf<Pair<String, Long>>()
 
     @Before
     fun logInOutsideChat() {
@@ -34,7 +38,10 @@ class AuthInteractorTest {
             conditionInteractor = ConditionInteractor(conditionRepository),
             personInteractor = PersonInteractor(unusedRepository()),
             notificationInteractor = NotificationInteractor(unusedRepository(), visitorInteractor)
-        ).logIn()
+        ).logIn(
+            sync = { syncCount++ },
+            updateCurrentReadMessageTime = { forwardedMarks.addAll(it) }
+        )
     }
 
     @After
@@ -75,7 +82,52 @@ class AuthInteractorTest {
         assertEquals(250L, conditionRepository.readTime)
     }
 
+    @Test fun backgroundCallbacksDoNotChangeSavedCountsOrReadPosition() {
+        conditionRepository.unreadCount = 8
+        conditionRepository.readTime = 100
+        for (status in listOf(ChatStatus.NOT_ON_CHAT_SCREEN_BACKGROUND_APP, ChatStatus.ON_CHAT_SCREEN_BACKGROUND_APP)) {
+            conditionRepository.status = status
+            authRepository.onUnreadMessages(4, false)
+            authRepository.onUnreadMessages(0, true)
+            authRepository.onReadMarks(listOf("latest" to 200L))
+            assertEquals(8, conditionRepository.unreadCount)
+            assertEquals(100L, conditionRepository.readTime)
+        }
+    }
+
+    @Test fun appLifecycleKeepsScreenIdentityAndClampsScrollPosition() {
+        val condition = ConditionInteractor(conditionRepository)
+        condition.goToChatScreen()
+        repeat(2) { condition.closeApp() }
+        assertEquals(ChatStatus.ON_CHAT_SCREEN_BACKGROUND_APP, condition.getStatusChat())
+        condition.openApp()
+        assertEquals(ChatStatus.ON_CHAT_SCREEN_FOREGROUND_APP, condition.getStatusChat())
+        condition.leaveChatScreen()
+        condition.closeApp()
+        assertEquals(ChatStatus.NOT_ON_CHAT_SCREEN_BACKGROUND_APP, condition.getStatusChat())
+        repeat(2) { condition.openApp() }
+        assertEquals(ChatStatus.NOT_ON_CHAT_SCREEN_FOREGROUND_APP, condition.getStatusChat())
+        for ((count, position) in listOf(-1 to 0, 0 to 0, 1 to 0, 7 to 6)) {
+            conditionRepository.unreadCount = count
+            assertEquals(position, condition.getInitialLoadKey())
+        }
+    }
+
+    @Test
+    fun onlyOpenForegroundChatReceivesSyncAndReadCallbacks() = runBlocking {
+        authRepository.onSync()
+        authRepository.onReadMarks(listOf("outside" to 10L))
+        conditionRepository.status = ChatStatus.ON_CHAT_SCREEN_FOREGROUND_APP
+        authRepository.onSync()
+        authRepository.onReadMarks(listOf("inside" to 20L))
+        assertEquals(1, syncCount)
+        assertEquals(listOf("inside" to 20L), forwardedMarks)
+        assertEquals(10L, conditionRepository.readTime)
+    }
+
     private class CallbackAuthRepository : IAuthRepository by unusedRepository<IAuthRepository>() {
+        lateinit var onSync: suspend () -> Unit
+            private set
         lateinit var onReadMarks: (List<Pair<String, Long>>) -> Unit
             private set
         lateinit var onUnreadMessages: (newUnreadCount: Int, hasUserMessage: Boolean) -> Unit
@@ -94,6 +146,7 @@ class AuthInteractorTest {
             updatePersonName: suspend (String?, String?) -> Unit,
             chatEventListener: ChatEventListener?
         ) {
+            onSync = sync
             onReadMarks = updateCurrentReadMessageTime
             onUnreadMessages = updateCountUnreadMessages
         }
@@ -103,7 +156,9 @@ class AuthInteractorTest {
         var unreadCount = 0
         var readTime = 0L
 
-        override fun getStatusChat() = ChatStatus.NOT_ON_CHAT_SCREEN_FOREGROUND_APP
+        var status = ChatStatus.NOT_ON_CHAT_SCREEN_FOREGROUND_APP
+        override fun getStatusChat() = status
+        override fun setStatusChat(newStatus: ChatStatus) { status = newStatus }
         override fun getCountUnreadMessages() = unreadCount
         override fun getCurrentReadMessageTime() = readTime
 

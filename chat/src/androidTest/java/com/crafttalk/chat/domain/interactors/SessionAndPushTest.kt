@@ -148,6 +148,38 @@ class SessionAndPushTest {
         assertEquals(listOf(check, check), push.requests)
     }
 
+    @Test
+    fun failedSubscriptionCheckDoesNotChangePushStateAndCanBeRetried() = withChat {
+        ChatParams.visitorHeaders = ChatParams.VisitorHeaders("reader", null)
+        val repository = NotificationRepository(push.api)
+        push.failOperation = "check-user-subscription"
+        repository.subscribe("reader")
+        repository.unSubscribe("reader")
+        val check = PushRequest("check-user-subscription", "reader")
+        assertEquals(listOf(check, check), push.requests)
+        push.failOperation = null
+        push.hasSubscription = false
+        repository.subscribe("reader")
+        assertEquals(listOf(check, PushRequest("set-user-subscription", "reader", PUSH_TOKEN)), push.requests.takeLast(2))
+    }
+
+    @Test
+    fun failedPushWritesDoNotTriggerUnboundedRetriesOrLeakAnOldToken() = withChat {
+        ChatParams.visitorHeaders = ChatParams.VisitorHeaders("reader", null)
+        val repository = NotificationRepository(push.api)
+        push.hasSubscription = false
+        push.failOperation = "set-user-subscription"
+        repository.subscribe("reader")
+        ChatParams.firebasePushToken = "rotated"
+        repository.subscribe("reader")
+        push.hasSubscription = true
+        push.failOperation = "delete-user-subscription"
+        repository.unSubscribe("reader")
+        assertEquals(6, push.requests.size)
+        assertEquals(listOf(PUSH_TOKEN, "rotated"), push.requests.mapNotNull { it.token })
+        assertEquals(PushRequest("delete-user-subscription", "reader"), push.requests.last())
+    }
+
     private fun withChat(scenario: TestChat.() -> Unit) = runBlocking {
         val previousMode = ChatParams.authMode
         val previousHeaders = ChatParams.visitorHeaders
@@ -225,6 +257,7 @@ class SessionAndPushTest {
         private val client = OkHttpClient()
         private val sentRequests = mutableListOf<Request>()
         var hasSubscription = true
+        var failOperation: String? = null
 
         // Deliver canned HTTP responses on the calling thread, without executing an OkHttp call.
         val api: NotificationApi = Retrofit.Builder()
@@ -252,6 +285,10 @@ class SessionAndPushTest {
         override fun newCall(request: Request): Call = object : Call by client.newCall(request) {
             override fun enqueue(responseCallback: Callback) {
                 sentRequests.add(request)
+                if (request.url.pathSegments.last() == failOperation) {
+                    responseCallback.onFailure(this, java.io.IOException("offline"))
+                    return
+                }
                 val isCheck = request.url.pathSegments.last() == "check-user-subscription"
                 val body = if (isCheck) """{"result":$hasSubscription}""" else ""
                 val response = Response.Builder()

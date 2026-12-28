@@ -147,7 +147,49 @@ class AttachmentDownloadsTest {
         assertEquals(DOWNLOADED, progress(attachment))
     }
 
+    @Test
+    fun malformedUrlRemovesTheEmptyFileAndResetsProgress() = withAttachments {
+        val row = addAttachment("broken", "report.pdf").copy(attachmentUrl = "broken-url")
+        var failures = 0
+        download(row, { error("Opened invalid URL") }, { failures++ })
+        assertEquals(1, failures)
+        assertEquals(NOT_DOWNLOADED, progress(row))
+        assertTrue(directory.listFiles().orEmpty().isEmpty())
+        assertTrue(server.requests.isEmpty())
+    }
+
+    @Test
+    fun inaccessibleDestinationFailsBeforeMakingARequest() = withAttachments {
+        val row = addAttachment("missing", "report.pdf")
+        assertTrue(directory.delete())
+        var failures = 0
+        download(row, { error("Opened missing file") }, { failures++ })
+        assertEquals(1, failures)
+        assertEquals(NOT_DOWNLOADED, progress(row))
+        assertTrue(server.requests.isEmpty())
+    }
+
+    @Test
+    fun signedDownloadRejectsRedirectWithoutSavingItsBody() = withAttachments {
+        ChatParams.visitorHeaders = ChatParams.VisitorHeaders(VISITOR_ID, "test-hash")
+        ChatParams.urlChatScheme = "http"
+        ChatParams.urlChatHost = server.baseUrl.removePrefix("http://")
+        val row = addAttachment("redirect", "report.pdf").copy(
+            attachmentUrl = "${server.baseUrl}/webchat/file/id/attachments/visitor/report.pdf"
+        )
+        server.enqueue(HttpReply("302 Found", location = "/other"))
+        server.enqueue(HttpReply("200 OK", "wrong".toByteArray()))
+        var failures = 0
+        download(row, { error("Followed signed redirect") }, { failures++ })
+        assertEquals(1, failures)
+        assertEquals(1, server.requests.size)
+        assertEquals(NOT_DOWNLOADED, progress(row))
+        assertTrue(directory.listFiles().orEmpty().isEmpty())
+    }
+
     private fun withAttachments(scenario: suspend TestAttachments.() -> Unit) = runBlocking {
+        val oldScheme = ChatParams.urlChatScheme
+        val oldHost = ChatParams.urlChatHost
         val previousHeaders = ChatParams.visitorHeaders
         val previousNamespace = ChatParams.urlChatNameSpace
         val database = Room.inMemoryDatabaseBuilder(context, ChatDatabase::class.java).build()
@@ -182,6 +224,8 @@ class AttachmentDownloadsTest {
             socket.executorService.shutdownNow()
             socketScope.cancel()
             database.close()
+            ChatParams.urlChatScheme = oldScheme
+            ChatParams.urlChatHost = oldHost
             ChatParams.visitorHeaders = previousHeaders
             ChatParams.urlChatNameSpace = previousNamespace
         }
@@ -228,7 +272,8 @@ class AttachmentDownloadsTest {
     private data class HttpReply(
         val status: String,
         val body: ByteArray = byteArrayOf(),
-        val contentLength: Int = body.size
+        val contentLength: Int = body.size,
+        val location: String? = null
     )
 
     private class AttachmentServer(
@@ -254,6 +299,7 @@ class AttachmentDownloadsTest {
                         val reply = replies.poll() ?: HttpReply("500 Unexpected Request")
                         val output = socket.getOutputStream()
                         val headers = "HTTP/1.1 ${reply.status}\r\n" +
+                            (reply.location?.let { "Location: $it\r\n" } ?: "") +
                             "Content-Length: ${reply.contentLength}\r\nConnection: close\r\n\r\n"
                         output.write(headers.toByteArray(Charsets.US_ASCII))
                         output.write(reply.body)

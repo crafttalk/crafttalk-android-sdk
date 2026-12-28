@@ -1,11 +1,13 @@
 package com.crafttalk.chat.domain.interactors
 
 import android.content.Context
+import android.content.ContextWrapper
+import android.os.Looper
 import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
-import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.room.Room
 import androidx.test.platform.app.InstrumentationRegistry
 import com.crafttalk.chat.data.api.socket.ScriptedAuthSocket
@@ -24,18 +26,22 @@ import com.crafttalk.chat.domain.entity.message.NetworkBodySearch
 import com.crafttalk.chat.domain.repository.INotificationRepository
 import com.crafttalk.chat.domain.repository.IPersonRepository
 import com.crafttalk.chat.initialization.Chat
+import com.crafttalk.chat.requireKnownIssueRun
 import com.crafttalk.chat.utils.AuthType
 import com.crafttalk.chat.utils.ChatParams
 import com.google.gson.Gson
+import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlin.properties.ReadOnlyProperty
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.joinAll
-import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.runBlocking
-import kotlin.properties.ReadOnlyProperty
+import kotlinx.coroutines.withTimeout
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
@@ -45,11 +51,9 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
-import org.junit.Ignore
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
-import java.io.File
 
 class VisitorSwitchTest {
     private val context = InstrumentationRegistry.getInstrumentation().targetContext
@@ -127,9 +131,16 @@ class VisitorSwitchTest {
         assertEquals(ChatParams.VisitorHeaders(unsignedVisitor.uuid, null), ChatParams.visitorHeaders)
     }
 
-    @Ignore("При смене UUID в активной сессии Chat.wakeUp отключает сокет без авторизации нового посетителя")
     @Test
-    fun publicWakeUpSwitchesRequestsFromAnActiveVisitorToTheNewVisitor() = withChat(AuthType.AUTH_WITHOUT_FORM) {
+    fun switchingActiveVisitorClearsOldHistoryAndChangesRequestHeaders() = switchActiveVisitor(false)
+
+    @Test
+    fun publicWakeUpSwitchesRequestsFromAnActiveVisitorToTheNewVisitor() {
+        requireKnownIssueRun("Новый посетитель не авторизуется при смене UUID активной сессии")
+        switchActiveVisitor(true)
+    }
+
+    private fun switchActiveVisitor(checkLogin: Boolean) = withChat(AuthType.AUTH_WITHOUT_FORM) {
         val a = visitor("a", hash = "signed-a")
         val b = visitor("b")
         val searchAs = searchClient()
@@ -146,10 +157,92 @@ class VisitorSwitchTest {
             awaitWakeUp()
             assertSearchHeaders(b.uuid, null, searchAs(b))
             assertTrue("Previous visitor's messages must be cleared", database.messageDao().getAllMessages().isEmpty())
-            assertLogin(b, fromClient = true)
-            assertTrue("Visitor B must have an active connection", transport.connected())
+            if (checkLogin) {
+                assertLogin(b, fromClient = true)
+                assertTrue("Visitor B must have an active connection", transport.connected())
+            }
         }
     }
+
+    @Test
+    fun dropAndWakeUpPreserveHistoryAndOnlyExplicitVisitorLoginReconnects() = withChat(AuthType.AUTH_WITHOUT_FORM) {
+        val reader = visitor("reader")
+        withFacade { awaitIdle ->
+            preferences.edit { it[stringPreferencesKey("userUUID")] = reader.uuid }
+            Chat.wakeUp(reader)
+            awaitIdle()
+            assertLogin(reader, true)
+            seedChatState(reader)
+            Chat.drop()
+            assertFalse(transport.connected())
+            Chat.wakeUp()
+            awaitIdle()
+            assertFalse(transport.connected())
+            assertEquals(2, condition.getCountUnreadMessages())
+            Chat.wakeUp(reader)
+            awaitIdle()
+            assertLogin(reader, true)
+            assertEquals(2, transport.connectCalls)
+            assertEquals(3, database.messageDao().getAllMessages().size)
+            assertEquals(READ_TIME, condition.getCurrentReadMessageTime())
+        }
+    }
+
+    @Test fun publicLogoutIsIdempotentAndRemovesCachedAttachments() = withChat(AuthType.AUTH_WITHOUT_FORM) {
+        signInAndSeed()
+        withFacade { awaitIdle ->
+            repeat(2) {
+                Chat.logOut(isolatedContext(context))
+                awaitIdle()
+                assertHistoryAndReadPointCleared()
+                assertSessionCleared()
+            }
+        }
+    }
+
+    @Test fun ioLogoutCallbackSeesClearedSessionExactlyOnce() = withChat(AuthType.AUTH_WITHOUT_FORM) {
+        signInAndSeed()
+        withFacade { awaitIdle ->
+            val results = mutableListOf<Int>()
+            Chat.logOutWithIOActionAfter(isolatedContext(context)) {
+                results.add(database.messageDao().getAllMessages().size)
+            }
+            awaitIdle()
+            assertEquals(listOf(0), results)
+            assertHistoryAndReadPointCleared()
+        }
+    }
+
+    @Test fun uiLogoutCallbackRunsOnMainAfterLocalCleanup() = withChat(AuthType.AUTH_WITHOUT_FORM) {
+        signInAndSeed()
+        withFacade { awaitIdle ->
+            val done = CountDownLatch(1)
+            var onMain = false
+            Chat.logOutWithUIActionAfter(isolatedContext(context)) {
+                onMain = Looper.myLooper() == Looper.getMainLooper() && ChatParams.visitorHeaders.hash == null
+                done.countDown()
+            }
+            awaitIdle()
+            assertTrue(done.await(5, TimeUnit.SECONDS))
+            assertTrue(onMain)
+            assertHistoryAndReadPointCleared()
+        }
+    }
+
+    @Test fun pushExceptionStillClearsIdentityReadMarksAndMessages() =
+        withChat(AuthType.AUTH_WITHOUT_FORM, failUnsubscribe = true) {
+            signInAndSeed()
+            logOut()
+            assertSessionCleared()
+        }
+
+    @Test fun pushExceptionMustNotLeavePrivateAttachmentsForTheNextVisitor() =
+        withChat(AuthType.AUTH_WITHOUT_FORM, failUnsubscribe = true) {
+            requireKnownIssueRun("Сбой отписки от push оставляет файлы посетителя после выхода")
+            signInAndSeed()
+            logOut()
+            assertHistoryAndReadPointCleared()
+        }
 
     private fun searchClient(): (Visitor) -> Request {
         val network = NetworkModule()
@@ -208,7 +301,7 @@ class VisitorSwitchTest {
         }
     }
 
-    private fun withChat(mode: AuthType, scenario: TestChat.() -> Unit) = runBlocking {
+    private fun withChat(mode: AuthType, failUnsubscribe: Boolean = false, scenario: TestChat.() -> Unit) = runBlocking {
         val previousMode = ChatParams.authMode
         val previousHeaders = ChatParams.visitorHeaders
         val previousScheme = ChatParams.urlChatScheme
@@ -239,7 +332,11 @@ class VisitorSwitchTest {
                 visitorInteractor,
                 condition,
                 PersonInteractor(UnusedPersonRepository),
-                NotificationInteractor(NoPushNotifications, visitorInteractor)
+                NotificationInteractor(object : INotificationRepository by NoPushNotifications {
+                    override fun unSubscribe(uuid: String) {
+                        if (failUnsubscribe) throw IllegalStateException("Push client unavailable")
+                    }
+                }, visitorInteractor)
             )
             condition.createSessionChat()
             condition.openApp()
@@ -271,6 +368,27 @@ class VisitorSwitchTest {
         val preferences: DataStore<Preferences>
     ) {
         private val attachment = File(filesDir, "previous-visitor.txt")
+
+        fun isolatedContext(base: Context) = object : ContextWrapper(base) {
+            override fun getApplicationContext(): Context = this
+            override fun getFilesDir(): File = this@TestChat.filesDir
+        }
+
+        fun signInAndSeed() {
+            val reader = visitor("reader", hash = "signed")
+            auth.logIn(reader)
+            assertLogin(reader, true)
+            seedChatState(reader)
+        }
+
+        fun assertSessionCleared() {
+            assertNull(ChatParams.visitorHeaders.hash)
+            assertNull(visitors.getVisitorFromClient())
+            assertTrue(database.messageDao().getAllMessages().isEmpty())
+            assertEquals(0, condition.getCountUnreadMessages())
+            assertEquals(0L, condition.getCurrentReadMessageTime())
+            assertFalse(condition.checkFlagAllHistoryLoaded())
+        }
 
         fun seedChatState(visitor: Visitor) {
             val messages = (1..3).map { number ->
@@ -313,8 +431,9 @@ class VisitorSwitchTest {
 
         fun assertHistoryAndReadPointCleared() {
             assertTrue("The shared history must be empty", database.messageDao().getAllMessages().isEmpty())
-            assertTrue(database.fileDao().getFilesNames().isEmpty())
-            assertFalse(attachment.exists())
+            val cached = database.fileDao().getFilesNames()
+            assertTrue("After logout: file exists=${attachment.exists()}, cached records=$cached",
+                !attachment.exists() && cached.isEmpty())
             assertFalse(condition.checkFlagAllHistoryLoaded())
             assertEquals(0L, condition.getCurrentReadMessageTime())
         }
